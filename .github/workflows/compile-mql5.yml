@@ -42,18 +42,35 @@ jobs:
           }
           Write-Host "MetaEditor installé : $editor"
 
-          # Le terminal, lancé par l'installeur, crée le dossier de données
-          # avec la bibliothèque standard (Include\Trade\Trade.mqh).
+          # L'installeur /auto ne lance pas le terminal : on le démarre une
+          # fois en mode portable, ce qui crée MQL5\ (avec la bibliothèque
+          # standard Include\Trade\Trade.mqh) dans le dossier d'installation.
+          # MetaEditor portable en secours si le terminal ne suffit pas.
+          $installDir = "C:\Program Files\MetaTrader 5"
+          Start-Process -FilePath "$installDir\terminal64.exe" -ArgumentList "/portable" -WorkingDirectory $installDir
           $trade = $null
-          $deadline = (Get-Date).AddMinutes(10)
+          $editorStarted = $false
+          $start = Get-Date
           while (-not $trade) {
-            $trade = Get-ChildItem -Path "$env:APPDATA\MetaQuotes\Terminal", "C:\Program Files\MetaTrader 5" `
+            $trade = Get-ChildItem -Path "$env:APPDATA\MetaQuotes\Terminal", $installDir `
                        -Recurse -Filter "Trade.mqh" -ErrorAction SilentlyContinue |
                      Where-Object { $_.FullName -like "*\Include\Trade\Trade.mqh" } | Select-Object -First 1
             if ($trade) { break }
-            if ((Get-Date) -gt $deadline) { throw "Bibliothèque standard MQL5 introuvable après 10 min" }
+            $elapsed = ((Get-Date) - $start).TotalMinutes
+            if (-not $editorStarted -and $elapsed -gt 3) {
+              Write-Host "Terminal sans effet après 3 min : lancement de MetaEditor en mode portable"
+              Start-Process -FilePath $editor -ArgumentList "/portable" -WorkingDirectory $installDir
+              $editorStarted = $true
+            }
+            if ($elapsed -gt 8) {
+              Get-ChildItem $installDir | ForEach-Object { Write-Host "  $($_.FullName)" }
+              Get-Process | Where-Object { $_.Name -match "terminal|metaeditor|mt5" } | ForEach-Object { Write-Host "  proc: $($_.Name)" }
+              throw "Bibliothèque standard MQL5 introuvable après 8 min"
+            }
             Start-Sleep -Seconds 10
           }
+          Start-Sleep -Seconds 15  # laisse finir l'extraction de la bibliothèque standard
+          Get-Process metaeditor64 -ErrorAction SilentlyContinue | Stop-Process -Force
           $mql5 = $trade.Directory.Parent.Parent.FullName
           Write-Host "Dossier MQL5 : $mql5"
           "MQL5_DIR=$mql5" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
