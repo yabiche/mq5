@@ -1,0 +1,111 @@
+name: Compile MQL5
+
+# Compile l'EA avec le MetaEditor officiel sur un runner Windows de GitHub.
+# Chaque erreur / warning du compilateur est remonté en annotation (lisible
+# dans l'onglet Actions et via l'API), et le log complet est publié en
+# artefact. Le job échoue s'il reste au moins 1 erreur OU 1 warning.
+#
+# Note : l'installation silencieuse (/auto) accepte le contrat de licence
+# MetaQuotes à chaque exécution.
+
+on:
+  push:
+    paths:
+      - "**.mq5"
+      - "**.mqh"
+      - ".github/workflows/compile-mql5.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer MetaTrader 5 (MetaEditor inclus)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = "$env:RUNNER_TEMP\mt5setup.exe"
+          Invoke-WebRequest -Uri "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" -OutFile $setup
+          Start-Process -FilePath $setup -ArgumentList "/auto"
+
+          $editor = "C:\Program Files\MetaTrader 5\MetaEditor64.exe"
+          $deadline = (Get-Date).AddMinutes(15)
+          while (-not (Test-Path $editor)) {
+            if ((Get-Date) -gt $deadline) { throw "MetaEditor64.exe introuvable après 15 min" }
+            Start-Sleep -Seconds 10
+          }
+          Write-Host "MetaEditor installé : $editor"
+
+          # Le terminal, lancé par l'installeur, crée le dossier de données
+          # avec la bibliothèque standard (Include\Trade\Trade.mqh).
+          $trade = $null
+          $deadline = (Get-Date).AddMinutes(10)
+          while (-not $trade) {
+            $trade = Get-ChildItem -Path "$env:APPDATA\MetaQuotes\Terminal", "C:\Program Files\MetaTrader 5" `
+                       -Recurse -Filter "Trade.mqh" -ErrorAction SilentlyContinue |
+                     Where-Object { $_.FullName -like "*\Include\Trade\Trade.mqh" } | Select-Object -First 1
+            if ($trade) { break }
+            if ((Get-Date) -gt $deadline) { throw "Bibliothèque standard MQL5 introuvable après 10 min" }
+            Start-Sleep -Seconds 10
+          }
+          $mql5 = $trade.Directory.Parent.Parent.FullName
+          Write-Host "Dossier MQL5 : $mql5"
+          "MQL5_DIR=$mql5" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          Get-Process terminal64 -ErrorAction SilentlyContinue | Stop-Process -Force
+          Get-Process mt5setup -ErrorAction SilentlyContinue | Stop-Process -Force
+
+      - name: Compiler
+        shell: pwsh
+        run: |
+          $editor = "C:\Program Files\MetaTrader 5\MetaEditor64.exe"
+          $logDir = "$env:GITHUB_WORKSPACE\compile-logs"
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $failed = $false
+
+          $files = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Recurse -Filter "*.mq5" |
+                   Where-Object { $_.FullName -notlike "*\.git\*" }
+          foreach ($f in $files) {
+            # Copie dans Experts\ du dossier de données (chemins d'include standards).
+            $dest = Join-Path "$env:MQL5_DIR\Experts" $f.Name
+            Copy-Item $f.FullName $dest -Force
+            $log = Join-Path $logDir ($f.BaseName + ".log")
+            Start-Process -FilePath $editor -ArgumentList "/compile:`"$dest`"", "/log:`"$log`"", "/inc:`"$env:MQL5_DIR`"" -Wait
+
+            if (-not (Test-Path $log)) { Write-Host "::error file=$($f.Name)::Aucun log de compilation produit"; $failed = $true; continue }
+            $lines = Get-Content $log
+            $lines | ForEach-Object { Write-Host $_ }
+
+            $rel = $f.FullName.Substring($env:GITHUB_WORKSPACE.Length + 1).Replace('\', '/')
+            foreach ($l in $lines) {
+              if ($l -match '\((\d+),(\d+)\)\s*:\s*(error|warning)\s+(\d+):\s*(.*)$') {
+                $kind = $Matches[3]; $msg = "$($Matches[3]) $($Matches[4]): $($Matches[5])"
+                Write-Host "::$kind file=$rel,line=$($Matches[1]),col=$($Matches[2])::$msg"
+              }
+            }
+
+            $result = $lines | Where-Object { $_ -match '(?i)result:\s*(\d+)\s+errors?,\s*(\d+)\s+warnings?' } | Select-Object -Last 1
+            if ($result -and $result -match '(?i)result:\s*(\d+)\s+errors?,\s*(\d+)\s+warnings?') {
+              $e = [int]$Matches[1]; $w = [int]$Matches[2]
+              Write-Host "::notice file=$rel::Compilation $($f.Name) : $e erreur(s), $w warning(s)"
+              if ($e -gt 0 -or $w -gt 0) { $failed = $true }
+              if (Test-Path ([IO.Path]::ChangeExtension($dest, ".ex5"))) { Copy-Item ([IO.Path]::ChangeExtension($dest, ".ex5")) $logDir }
+            } else {
+              Write-Host "::error file=$rel::Ligne 'Result' introuvable dans le log"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Publier les logs et l'ex5
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-logs
+          path: compile-logs
