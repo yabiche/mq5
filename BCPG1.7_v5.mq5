@@ -147,9 +147,38 @@
 //|         plus que ce 2e cas (magic == InpMagic mais jambe          |
 //|         introuvable dans g_positions[]) : un signal d'anomalie   |
 //|         propre, plus un mélange bug+trades manuels.              |
+//| v1.92 : module de CONFLUENCE (InpUseConfluence, défaut false =   |
+//|         comportement strictement identique à v1.91). Avant le    |
+//|         contrôle MaxOpenTrades de BuildThreeLegBundleFromSignal()|
+//|         le marché du symbole signalé est analysé sur bougies     |
+//|         CLÔTURÉES du TF InpZoneTimeframe (CopyRates sur CE       |
+//|         symbole, pas _Symbol) avec 4 outils : zones offre/demande|
+//|         (fractals, fusion, force=touches), Quasimodo (L-H-LL-HH /|
+//|         H-L-HH-LL), Order Block validé par FVG (mitigation en %),|
+//|         OTE Fibonacci de la dernière jambe swing. Score pondéré  |
+//|         (ou VETO) -> FULL (lot normal) / REDUCED (lot x          |
+//|         InpReducedLotMult, appliqué dans ResolveLegLot après le  |
+//|         sizing ATR, jamais en coupe-circuit) / REJECT (IGNORE =  |
+//|         signal consommé sans ouverture, ou MIN_LOT). Données pas |
+//|         prêtes = FAIL-OPEN (DATA_NOT_READY, exécution v1.91).    |
+//|         MODE OMBRE (InpConfluenceShadow, défaut true) : tout est |
+//|         calculé et journalisé mais le bundle s'ouvre exactement  |
+//|         comme en v1.91. Journaux : archives\confluence_log.csv   |
+//|         (1 ligne/signal, tickets SCOUT/MAIN pour jointure avec   |
+//|         history_pnl.csv), confluence_recovery_link.csv (ticket   |
+//|         RECOVERY ouvert plus tard), confluence_virtual.csv (suivi|
+//|         virtuel TP1_FIRST/SL_FIRST/TIMEOUT des signaux rejetés,  |
+//|         par les ticks). Cache par symbole recalculé à chaque     |
+//|         nouvelle barre, préchauffé en OnTimer (InpConfluence     |
+//|         Symbols). ATR des zones calculé sur les barres copiées   |
+//|         (aucun handle indicateur supplémentaire). Clés TF=/SRC=  |
+//|         ajoutées par le bot : lues pour le CSV, ignorées par le  |
+//|         parsing TP/SL et retirées de la signature anti-doublon   |
+//|         (signature identique à v1.91 pour un même signal).       |
+//|         Dessin optionnel (InpConfluenceDraw) : objets "CFL_".    |
 //+------------------------------------------------------------------+
 #property copyright   "Parfait JABEA"
-#property version     "1.91"
+#property version     "1.92"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -306,6 +335,56 @@ input double           InpFallbackTP2RMultiple     = 2.0;      // TP2 de secours
 input bool             InpLogClosedTradesToCsv     = true;      // Active l'export CSV des clôtures
 input string           InpHistoryPnLFile           = "archives\\history_pnl.csv"; // Fichier CSV d'historique P&L
 
+// --- Confluence (v1.92) ---
+// Analyse le marché du symbole signalé (bougies CLÔTURÉES du TF des zones,
+// sans repaint) avec 4 outils, puis décide : bundle normal (FULL), lot
+// réduit (REDUCED) ou rejet (REJECT). InpUseConfluence=false => strictement
+// v1.91. InpConfluenceShadow=true => tout est calculé et journalisé, mais
+// le bundle s'ouvre exactement comme en v1.91 (aucun rejet, lot inchangé).
+enum ENUM_CFL_MODE
+{
+   CFL_MODE_SCORE = 0,   // SCORE : somme pondérée des outils alignés
+   CFL_MODE_VETO  = 1    // VETO : au moins 1 outil aligné suffit
+};
+enum ENUM_CFL_REJECT_ACTION
+{
+   CFL_REJECT_IGNORE  = 0,   // IGNORE : signal consommé, aucun bundle
+   CFL_REJECT_MIN_LOT = 1    // MIN_LOT : bundle ouvert au lot minimum broker
+};
+input bool                   InpUseConfluence        = false;          // Active le module de confluence (false = v1.91 strict)
+input bool                   InpConfluenceShadow     = true;           // Mode ombre : calcule + journalise, n'agit jamais sur le bundle
+input ENUM_CFL_MODE          InpConfluenceMode       = CFL_MODE_SCORE; // SCORE (seuils) ou VETO (>=1 outil aligné)
+input ENUM_TIMEFRAMES        InpZoneTimeframe        = PERIOD_H1;      // TF d'analyse des 4 outils
+input int                    InpZoneLookbackBars     = 300;            // Barres clôturées analysées
+input int                    InpSwingBars            = 3;              // Fractal : N barres de chaque côté d'un swing
+input int                    InpCflATRPeriod         = 14;             // Période de l'ATR (Wilder) du TF des zones, base des tolérances
+input double                 InpZoneTolATR           = 0.10;           // Tolérance (x ATR) autour des zones / OB / OTE pour "contient l'entrée"
+input double                 InpZoneMinWidthATR      = 0.10;           // Largeur mini d'une zone offre/demande (x ATR), si mèche->corps trop fin
+input double                 InpQMTolATR             = 0.25;           // Demi-largeur de la zone QM autour du niveau (x ATR)
+input int                    InpOBMaxLookback        = 5;              // Nb max de bougies remontées pour trouver l'OB avant l'impulsion FVG
+input double                 InpOBMitigationPct      = 50.0;           // OB mitigé quand le prix y est revenu de ce % (depuis le bord d'entrée)
+input double                 InpFiboOTEMin           = 0.618;          // Retracement OTE mini
+input double                 InpFiboOTEMax           = 0.786;          // Retracement OTE maxi
+input double                 InpWeightZone           = 1.0;            // Poids : zone offre/demande alignée
+input double                 InpWeightQM             = 1.0;            // Poids : Quasimodo aligné
+input double                 InpWeightOBFVG          = 1.0;            // Poids : Order Block (+FVG) aligné
+input double                 InpWeightFibo           = 1.0;            // Poids : OTE Fibonacci aligné
+input double                 InpWeightSLProtected    = 0.5;            // Bonus : SL du signal placé derrière une zone alignée
+input double                 InpPenaltyOpposite      = -1.0;           // Pénalité (une seule fois) : entrée dans une structure opposée
+input double                 InpScoreFull            = 2.0;            // Score >= seuil : lot normal (FULL)
+input double                 InpScoreReduced         = 1.0;            // Score >= seuil : lot réduit (REDUCED), sinon REJECT
+input double                 InpReducedLotMult       = 0.5;            // Multiplicateur de lot en REDUCED (après sizing ATR, plancher = lot min broker)
+input bool                   InpReducedMainOnly      = true;           // REDUCED : true = MAIN seulement, false = SCOUT+MAIN+RECOVERY
+input ENUM_CFL_REJECT_ACTION InpRejectAction         = CFL_REJECT_IGNORE; // Action sur REJECT (MIN_LOT s'applique aux 3 jambes)
+input string                 InpConfluenceSymbols    = "";             // CSV des symboles préchauffés en OnTimer (les autres : calcul à la volée)
+input string                 InpConfluenceLogFile    = "archives\\confluence_log.csv";           // Journal des décisions (1 ligne/signal)
+input string                 InpConfluenceVirtualFile = "archives\\confluence_virtual.csv";      // Résultat du suivi virtuel
+input string                 InpConfluenceRecoveryLinkFile = "archives\\confluence_recovery_link.csv"; // Lien signal -> ticket RECOVERY
+input bool                   InpConfluenceVirtualAll = false;          // Suivi virtuel de TOUS les signaux évalués (sinon : REJECT actifs seulement)
+input int                    InpVirtualTimeoutHours  = 24;             // Suivi virtuel : TIMEOUT après N heures
+input bool                   InpConfluenceDraw       = false;          // Dessine zones/QM/OB/FVG/OTE (graphique du symbole uniquement)
+input bool                   InpConfluenceVerbose    = true;           // Journal détaillé (recalculs du cache)
+
 //=========================
 //== ETAT / VARIABLES    ==
 //=========================
@@ -409,6 +488,98 @@ struct SignalBundleState
 };
 ManagedPosition   g_positions[];
 SignalBundleState g_bundle;
+
+//-------------------------
+// v1.92 : module de confluence (fonctions : bloc "CONFLUENCE" plus bas)
+//-------------------------
+#define CFL_TOOL_ZONE   0
+#define CFL_TOOL_QM     1
+#define CFL_TOOL_OB     2
+#define CFL_TOOL_FIB    3
+#define CFL_TOOL_FVG    4     // dessin uniquement : jamais compté dans le score
+#define CFL_MAX_VIRTUAL 500
+#define CFL_RETRY_SEC   10    // délai mini entre 2 recalculs échoués (préchauffage)
+#define CFL_VIRTUAL_PENDING_FILE "archives\\confluence_virtual_pending.csv"
+
+// Structure "simple" (aucune chaîne, aucun tableau dynamique) : copiable
+// sans risque, rattachée à son symbole par l'index de cache (stable : une
+// entrée de cache n'est jamais supprimée avant OnDeinit).
+struct CflZone
+{
+   int      sym_idx;   // index dans g_cfl_cache[]
+   int      tool;      // CFL_TOOL_*
+   int      dir;       // +1 = demande / haussier, -1 = offre / baissier
+   double   lo;
+   double   hi;
+   int      touches;   // force : origines fusionnées + retests
+   datetime t_from;    // heure de la bougie d'origine (dessin)
+   double   inval;     // prix d'invalidation (info)
+};
+
+struct CflSymbolCache
+{
+   string   symbol;
+   datetime last_bar_time;  // heure d'ouverture de la barre en cours lors du dernier calcul réussi
+   datetime last_attempt;
+   bool     ready;
+   double   atr;
+   int      n_zone;
+   int      n_qm;
+   int      n_ob;
+   int      n_fib;
+   string   last_error;
+};
+
+struct ConfluenceResult
+{
+   bool     evaluated;
+   bool     data_ready;
+   bool     shadow;
+   string   symbol;
+   string   direction;
+   double   entry;
+   double   sl;
+   double   tp1;
+   double   tp2;
+   bool     zone;
+   bool     qm;
+   bool     obfvg;
+   bool     fibo;
+   bool     sl_protected;
+   bool     opposite;
+   int      aligned_count;
+   double   score;
+   string   decision;      // FULL / REDUCED / REJECT / DATA_NOT_READY
+   double   lot_mult;      // multiplicateur qui s'applique (ou s'appliquerait en mode ombre)
+   bool     min_lot;       // REJECT + MIN_LOT
+   bool     blocked;       // REJECT + IGNORE en mode actif : le bundle ne s'ouvre pas
+   double   atr;
+   string   detail;
+};
+
+struct CflVirtualTrack
+{
+   string   uid;
+   string   symbol;
+   string   direction;
+   double   entry;
+   double   sl;
+   double   tp1;
+   string   decision;
+   int      shadow;
+   string   bundle_status;
+   datetime started_at;
+   ulong    last_msc;       // dernier instant (ms) déjà parcouru dans les ticks
+};
+
+CflZone           g_cfl_zones[];
+CflSymbolCache    g_cfl_cache[];
+CflVirtualTrack   g_cfl_virtual[];
+string            g_cfl_prewarm[];
+double            g_cfl_lot_mult      = 1.0;    // réinitialisé à chaque nouveau signal (ResetSignalStateForNewSignal)
+bool              g_cfl_force_min_lot = false;  // REJECT + MIN_LOT en mode actif
+string            g_sig_tf            = "";     // clé TF= du signal (bot v1.92), journal uniquement
+string            g_sig_src           = "";     // clé SRC= du signal (groupe source), journal uniquement
 
 //=========================
 //== OUTILS / HELPERS    ==
@@ -543,9 +714,39 @@ double NormalizePriceForSymbol(const string sym, const double price)
    return NormalizeDouble(price, digits);
 }
 
+// v1.92 : retire les clés de métadonnées "TF=" / "SRC=" ajoutées par le bot
+// (signal_all_merged.py v1.92). Sans ça, un même signal relayé par 2 groupes
+// (SRC différent) ne serait plus reconnu par l'anti-doublon. Un signal sans
+// ces clés est renvoyé tel quel : signature strictement identique à v1.91.
+string StripSignalMetaKeys(const string raw)
+{
+   if(StringFind(raw, "|") < 0)
+      return raw;
+
+   string parts[];
+   int n = StringSplit(raw, '|', parts);
+   if(n <= 1)
+      return raw;
+
+   // parts[0] = direction, parts[1] = symbole : jamais retirés.
+   string out     = parts[0];
+   bool   removed = false;
+   for(int i = 1; i < n; i++)
+   {
+      string up = ToUpperCopy(Trim(parts[i]));
+      if(i >= 2 && (StringFind(up, "TF=") == 0 || StringFind(up, "SRC=") == 0))
+      {
+         removed = true;
+         continue;
+      }
+      out += "|" + parts[i];
+   }
+   return (removed ? out : raw);
+}
+
 string MakeSignalSignature(const string raw)
 {
-   string s = CollapseSpaces(Trim(raw));
+   string s = CollapseSpaces(Trim(StripSignalMetaKeys(raw)));
    if(StringLen(s) == 0) return "";
    return s;
 }
@@ -589,6 +790,13 @@ void ResetSignalStateForNewSignal()
    g_sl_zone_touched  = false;
    g_positionA_opened = false;
    g_positionB_opened = false;
+
+   // v1.92 : la décision de confluence est propre à chaque signal (y compris
+   // la jambe RECOVERY, ouverte plus tard mais rattachée au même g_bundle).
+   g_cfl_lot_mult      = 1.0;
+   g_cfl_force_min_lot = false;
+   g_sig_tf            = "";
+   g_sig_src           = "";
 
    g_bundle.active               = false;
    g_bundle.raw_signal           = "";
@@ -922,7 +1130,8 @@ double ResolveLegLot(const string symbol,
                      const bool useMatrix,
                      const bool isScout,
                      bool &allowed,
-                     string &slotLabel)
+                     string &slotLabel,
+                     const PositionRole legRole = ROLE_UNKNOWN) // v1.92 : jambe concernée (option REDUCED "MAIN seulement")
 {
    allowed   = true;
    slotLabel = "DIRECT";
@@ -960,6 +1169,32 @@ double ResolveLegLot(const string symbol,
       {
          slotLabel += StringFormat("|VOL(x%.2f)", adjusted / lot);
          lot = adjusted;
+      }
+   }
+
+   // v1.92 : décision de confluence, APRÈS le sizing ATR. Jamais en mode
+   // ombre, jamais quand la confluence est désactivée (v1.91 strict), et
+   // jamais en coupe-circuit (retour anticipé plus haut : le lot minimum
+   // reste prioritaire). Plancher au lot minimum broker : sans lui,
+   // NormalizeVolumeForSymbol renverrait 0 sous le minimum et la jambe
+   // serait bloquée (BlockSignalByMatrix) au lieu d'être réduite.
+   if(InpUseConfluence && !InpConfluenceShadow && lot > 0.0)
+   {
+      if(g_cfl_force_min_lot)
+      {
+         slotLabel += "|CFL_REJECT_MIN_LOT";
+         return GetBrokerMinLot(symbol);
+      }
+
+      bool legConcerned = (!InpReducedMainOnly || legRole == ROLE_MAIN);
+      if(legConcerned && g_cfl_lot_mult > 0.0 && MathAbs(g_cfl_lot_mult - 1.0) > EPS)
+      {
+         double minLot  = GetBrokerMinLot(symbol);
+         double reduced = NormalizeVolumeForSymbol(symbol, lot * g_cfl_lot_mult);
+         if(reduced < minLot - EPS)
+            reduced = minLot;
+         slotLabel += StringFormat("|CFL(x%.2f)", g_cfl_lot_mult);
+         lot = reduced;
       }
    }
 
@@ -1950,6 +2185,8 @@ bool ParseSignalLine(const string raw)
    g_direction = "";
    g_symbol    = "";
    g_tp1 = g_tp2 = g_stop = 0.0;
+   g_sig_tf    = ""; // v1.92 : métadonnées du bot (journal de confluence uniquement)
+   g_sig_src   = "";
 
    string content = raw;
    if(StringLen(Trim(content)) == 0) return false;
@@ -2002,6 +2239,13 @@ bool ParseSignalLine(const string raw)
             g_tp2 = num;
          else if(StringFind(key, "SL") != -1)
             g_stop = num;
+         // v1.92 : "TF" et "SRC" ne contiennent ni "TP" ni "SL" : les tests
+         // ci-dessus ne les capturent jamais (TP1/TP2/SL inchangés). Ils sont
+         // seulement mémorisés pour confluence_log.csv.
+         else if(key == "TF")
+            g_sig_tf = val;
+         else if(key == "SRC")
+            g_sig_src = val;
       }
    }
    else
@@ -2315,6 +2559,1187 @@ void ReleaseATRHandles()
 }
 
 //=========================
+//== CONFLUENCE (v1.92)   ==
+//=========================
+// Analyse du marché du symbole SIGNALÉ (CopyRates sur ce symbole, jamais
+// _Symbol) sur bougies CLÔTURÉES uniquement (start_pos=1 : la barre en cours
+// n'est jamais lue => aucun repaint). Tableau de barres chronologique :
+// r[0] = plus ancienne, r[n-1] = dernière barre clôturée.
+//
+// 4 outils, chacun produit des zones (CflZone) de direction +1 / -1 :
+//  1) ZONE : offre/demande à partir des swings (fractal N/N), de l'extrême
+//     de la mèche au corps de la bougie swing, invalidée par une clôture
+//     au-delà, fusion des zones qui se chevauchent, force = touches.
+//  2) QM   : Quasimodo classique. Haussier = L, H, LL (<L), HH (>H) ; niveau
+//     = L (épaule gauche) ± InpQMTolATR x ATR ; invalidé par une clôture
+//     sous le LL. Baissier symétrique (H, L, HH, LL ; niveau = H).
+//  3) OB   : FVG 3 bougies chronologiques (haussier : low(3) > high(1)) ;
+//     OB = dernière bougie opposée (baissière pour un FVG haussier) parmi la
+//     bougie 1 et les InpOBMaxLookback-1 précédentes ; valide tant que non
+//     mitigé (retour de InpOBMitigationPct % dans l'OB sur barres clôturées).
+//  4) FIB  : dernière jambe swing->swing confirmée ; zone OTE
+//     [InpFiboOTEMin ; InpFiboOTEMax] ; invalidée par une clôture au-delà
+//     de l'une des deux extrémités de la jambe.
+// Les FVG eux-mêmes ne comptent pas dans le score (dessin seulement).
+
+void CflResetResult(ConfluenceResult &cr)
+{
+   cr.evaluated     = false;
+   cr.data_ready    = false;
+   cr.shadow        = InpConfluenceShadow;
+   cr.symbol        = "";
+   cr.direction     = "";
+   cr.entry         = 0.0;
+   cr.sl            = 0.0;
+   cr.tp1           = 0.0;
+   cr.tp2           = 0.0;
+   cr.zone          = false;
+   cr.qm            = false;
+   cr.obfvg         = false;
+   cr.fibo          = false;
+   cr.sl_protected  = false;
+   cr.opposite      = false;
+   cr.aligned_count = 0;
+   cr.score         = 0.0;
+   cr.decision      = "";
+   cr.lot_mult      = 1.0;
+   cr.min_lot       = false;
+   cr.blocked       = false;
+   cr.atr           = 0.0;
+   cr.detail        = "";
+}
+
+string CflToolName(const int tool)
+{
+   if(tool == CFL_TOOL_ZONE) return "ZONE";
+   if(tool == CFL_TOOL_QM)   return "QM";
+   if(tool == CFL_TOOL_OB)   return "OB";
+   if(tool == CFL_TOOL_FIB)  return "FIB";
+   if(tool == CFL_TOOL_FVG)  return "FVG";
+   return "?";
+}
+
+string CflBoolStr(const bool b) { return (b ? "1" : "0"); }
+
+int CflSymbolDigits(const string sym)
+{
+   long d = 0;
+   if(!SymbolInfoInteger(sym, SYMBOL_DIGITS, d) || d < 0 || d > 10)
+      return _Digits;
+   return (int)d;
+}
+
+//------------------------- cache par symbole -------------------------
+int CflFindCache(const string symbol)
+{
+   for(int i = 0; i < ArraySize(g_cfl_cache); i++)
+   {
+      if(StringCompare(g_cfl_cache[i].symbol, symbol, false) == 0)
+         return i;
+   }
+   return -1;
+}
+
+int CflGetOrCreateCache(const string symbol)
+{
+   int idx = CflFindCache(symbol);
+   if(idx >= 0)
+      return idx;
+
+   int n = ArraySize(g_cfl_cache);
+   if(ArrayResize(g_cfl_cache, n + 1) != n + 1)
+      return -1;
+   g_cfl_cache[n].symbol        = symbol;
+   g_cfl_cache[n].last_bar_time = 0;
+   g_cfl_cache[n].last_attempt  = 0;
+   g_cfl_cache[n].ready         = false;
+   g_cfl_cache[n].atr           = 0.0;
+   g_cfl_cache[n].n_zone        = 0;
+   g_cfl_cache[n].n_qm          = 0;
+   g_cfl_cache[n].n_ob          = 0;
+   g_cfl_cache[n].n_fib         = 0;
+   g_cfl_cache[n].last_error    = "";
+   return n;
+}
+
+void CflPushZone(CflZone &arr[], const int symIdx, const int tool, const int dir,
+                 const double lo, const double hi, const int touches,
+                 const datetime tFrom, const double inval)
+{
+   int k = ArraySize(arr);
+   if(ArrayResize(arr, k + 1, 64) != k + 1)
+      return;
+   arr[k].sym_idx = symIdx;
+   arr[k].tool    = tool;
+   arr[k].dir     = dir;
+   arr[k].lo      = MathMin(lo, hi);
+   arr[k].hi      = MathMax(lo, hi);
+   arr[k].touches = touches;
+   arr[k].t_from  = tFrom;
+   arr[k].inval   = inval;
+}
+
+//------------------------- briques de calcul -------------------------
+double CflTrueRange(const MqlRates &r[], const int i)
+{
+   if(i <= 0)
+      return r[0].high - r[0].low;
+   double pc = r[i - 1].close;
+   return MathMax(r[i].high - r[i].low, MathMax(MathAbs(r[i].high - pc), MathAbs(r[i].low - pc)));
+}
+
+// ATR de Wilder calculé directement sur les barres déjà copiées (pas de
+// handle iATR : jamais de buffer "pas encore calculé" sur un symbole tout
+// juste sélectionné, et rien à libérer en OnDeinit).
+double CflComputeATR(const MqlRates &r[], const int n, const int period)
+{
+   int P = MathMax(1, period);
+   if(n < P + 2)
+      return 0.0;
+
+   double atr = 0.0;
+   for(int i = 1; i <= P; i++)
+      atr += CflTrueRange(r, i);
+   atr /= (double)P;
+
+   for(int i = P + 1; i < n; i++)
+      atr = (atr * (double)(P - 1) + CflTrueRange(r, i)) / (double)P;
+
+   return atr;
+}
+
+// Fractal : strictement plus haut que les N barres de gauche, et pas
+// dépassé par les N barres de droite (en cas d'égalité, le premier des deux
+// sommets est retenu). Exige N barres CLÔTURÉES à droite => confirmé.
+bool CflIsSwingHigh(const MqlRates &r[], const int i, const int N, const int n)
+{
+   if(i - N < 0 || i + N > n - 1)
+      return false;
+   for(int k = 1; k <= N; k++)
+   {
+      if(r[i - k].high >= r[i].high) return false;
+      if(r[i + k].high >  r[i].high) return false;
+   }
+   return true;
+}
+
+bool CflIsSwingLow(const MqlRates &r[], const int i, const int N, const int n)
+{
+   if(i - N < 0 || i + N > n - 1)
+      return false;
+   for(int k = 1; k <= N; k++)
+   {
+      if(r[i - k].low <= r[i].low) return false;
+      if(r[i + k].low <  r[i].low) return false;
+   }
+   return true;
+}
+
+// true si une barre clôturée d'index > fromIdx a clôturé sous `below`
+// (below > 0) ou au-dessus de `above` (above > 0).
+bool CflClosedBeyond(const MqlRates &r[], const int n, const int fromIdx, const double below, const double above)
+{
+   for(int j = MathMax(0, fromIdx + 1); j < n; j++)
+   {
+      if(below > 0.0 && r[j].close < below - EPS) return true;
+      if(above > 0.0 && r[j].close > above + EPS) return true;
+   }
+   return false;
+}
+
+// Nombre d'épisodes de retour dans la zone (barres consécutives = 1 seul).
+int CflCountRetests(const MqlRates &r[], const int n, const int fromIdx, const double lo, const double hi, const int dir)
+{
+   int  count = 0;
+   bool prev  = false;
+   for(int j = MathMax(0, fromIdx); j < n; j++)
+   {
+      bool touched = (dir > 0 ? (r[j].low <= hi + EPS) : (r[j].high >= lo - EPS));
+      if(touched && !prev)
+         count++;
+      prev = touched;
+   }
+   return count;
+}
+
+//------------------------- recalcul complet d'un symbole -------------------------
+bool CflRecompute(const int idx, string &why)
+{
+   why = "";
+   if(idx < 0 || idx >= ArraySize(g_cfl_cache))
+   {
+      why = "BAD_CACHE_INDEX";
+      return false;
+   }
+
+   string sym  = g_cfl_cache[idx].symbol;
+   int    N    = MathMax(1, InpSwingBars);
+   int    P    = MathMax(1, InpCflATRPeriod);
+   int    LB   = MathMax(20, InpZoneLookbackBars);
+   int    need = LB + 2 * N + P + 2;
+
+   MqlRates r[];
+   ArraySetAsSeries(r, false);
+   ResetLastError();
+   int got = CopyRates(sym, InpZoneTimeframe, 1, need, r);
+   if(got < need || ArraySize(r) < need)
+   {
+      why = StringFormat("COPYRATES_%d_OF_%d_ERR_%d", got, need, GetLastError());
+      return false;
+   }
+   int n = ArraySize(r);
+
+   double atr = CflComputeATR(r, n, P);
+   if(atr <= EPS)
+   {
+      why = "ATR_ZERO";
+      return false;
+   }
+
+   int start = MathMax(1, n - LB);
+   double zoneMinW = MathMax(0.0, InpZoneMinWidthATR) * atr;
+   double qmTol    = MathMax(0.0, InpQMTolATR) * atr;
+
+   // --- swings confirmés (chronologiques) ---
+   int swIdx[];
+   int swDir[];
+   ArrayResize(swIdx, 0, 64);
+   ArrayResize(swDir, 0, 64);
+   for(int i = start; i <= n - 1 - N; i++)
+   {
+      if(CflIsSwingHigh(r, i, N, n))
+      {
+         int k = ArraySize(swIdx);
+         ArrayResize(swIdx, k + 1, 64);
+         ArrayResize(swDir, k + 1, 64);
+         swIdx[k] = i;
+         swDir[k] = 1;
+      }
+      if(CflIsSwingLow(r, i, N, n))
+      {
+         int k = ArraySize(swIdx);
+         ArrayResize(swIdx, k + 1, 64);
+         ArrayResize(swDir, k + 1, 64);
+         swIdx[k] = i;
+         swDir[k] = -1;
+      }
+   }
+   int nsw = MathMin(ArraySize(swIdx), ArraySize(swDir));
+
+   CflZone tmp[];
+   ArrayResize(tmp, 0, 128);
+
+   // --- 1) zones offre / demande ---
+   CflZone sd[];
+   ArrayResize(sd, 0, 64);
+   for(int s = 0; s < nsw; s++)
+   {
+      int i = swIdx[s];
+      if(i < 0 || i >= n)
+         continue;
+
+      double lo  = 0.0;
+      double hi  = 0.0;
+      int    dir = 0;
+      if(swDir[s] < 0)
+      {
+         dir = 1;  // demande sous un swing low
+         lo  = r[i].low;
+         hi  = MathMin(r[i].open, r[i].close);
+         if(hi - lo < zoneMinW) hi = lo + zoneMinW;
+         if(CflClosedBeyond(r, n, i, lo, 0.0))
+            continue;
+      }
+      else
+      {
+         dir = -1; // offre au-dessus d'un swing high
+         hi  = r[i].high;
+         lo  = MathMax(r[i].open, r[i].close);
+         if(hi - lo < zoneMinW) lo = hi - zoneMinW;
+         if(CflClosedBeyond(r, n, i, 0.0, hi))
+            continue;
+      }
+      int touches = 1 + CflCountRetests(r, n, i + N + 1, lo, hi, dir);
+      CflPushZone(sd, idx, CFL_TOOL_ZONE, dir, lo, hi, touches, r[i].time, (dir > 0 ? lo : hi));
+   }
+
+   // Fusion des zones de même sens qui se chevauchent (force cumulée).
+   bool merged = true;
+   int  guard  = 0;
+   while(merged && guard < 10000)
+   {
+      merged = false;
+      guard++;
+      int m = ArraySize(sd);
+      for(int a = 0; a < m && !merged; a++)
+      {
+         for(int b = a + 1; b < m; b++)
+         {
+            if(sd[a].dir != sd[b].dir)
+               continue;
+            if(sd[a].lo <= sd[b].hi + EPS && sd[b].lo <= sd[a].hi + EPS)
+            {
+               sd[a].lo      = MathMin(sd[a].lo, sd[b].lo);
+               sd[a].hi      = MathMax(sd[a].hi, sd[b].hi);
+               sd[a].touches = sd[a].touches + sd[b].touches;
+               sd[a].t_from  = (sd[a].t_from < sd[b].t_from ? sd[a].t_from : sd[b].t_from);
+               sd[a].inval   = (sd[a].dir > 0 ? sd[a].lo : sd[a].hi);
+               ArrayRemove(sd, b, 1); // count explicite (voir v1.90)
+               merged = true;
+               break;
+            }
+         }
+      }
+   }
+   int nZone = ArraySize(sd);
+   for(int z = 0; z < nZone; z++)
+      CflPushZone(tmp, idx, CFL_TOOL_ZONE, sd[z].dir, sd[z].lo, sd[z].hi, sd[z].touches, sd[z].t_from, sd[z].inval);
+
+   // --- liste alternée des swings (haut/bas/haut...) pour QM + Fibo ---
+   // Deux swings consécutifs de même type : on garde le plus extrême.
+   int    altIdx[];
+   int    altDir[];
+   double altPx[];
+   ArrayResize(altIdx, 0, 64);
+   ArrayResize(altDir, 0, 64);
+   ArrayResize(altPx,  0, 64);
+   for(int s = 0; s < nsw; s++)
+   {
+      int    i  = swIdx[s];
+      int    d  = swDir[s];
+      double px = (d > 0 ? r[i].high : r[i].low);
+      int    m  = ArraySize(altIdx);
+      if(m > 0 && altDir[m - 1] == d)
+      {
+         if((d > 0 && px > altPx[m - 1]) || (d < 0 && px < altPx[m - 1]))
+         {
+            altIdx[m - 1] = i;
+            altPx[m - 1]  = px;
+         }
+         continue;
+      }
+      ArrayResize(altIdx, m + 1, 64);
+      ArrayResize(altDir, m + 1, 64);
+      ArrayResize(altPx,  m + 1, 64);
+      altIdx[m] = i;
+      altDir[m] = d;
+      altPx[m]  = px;
+   }
+   int nalt = MathMin(ArraySize(altIdx), MathMin(ArraySize(altDir), ArraySize(altPx)));
+
+   // --- 2) Quasimodo ---
+   int nQM = 0;
+   for(int k = 0; k + 3 < nalt; k++)
+   {
+      if(altDir[k] < 0)
+      {
+         // Haussier : L(k) H(k+1) LL(k+2) HH(k+3)
+         if(altPx[k + 2] < altPx[k] - EPS && altPx[k + 3] > altPx[k + 1] + EPS)
+         {
+            double level = altPx[k];
+            double inval = altPx[k + 2];
+            if(!CflClosedBeyond(r, n, altIdx[k + 2], inval, 0.0))
+            {
+               CflPushZone(tmp, idx, CFL_TOOL_QM, 1, level - qmTol, level + qmTol, 1, r[altIdx[k]].time, inval);
+               nQM++;
+            }
+         }
+      }
+      else
+      {
+         // Baissier : H(k) L(k+1) HH(k+2) LL(k+3)
+         if(altPx[k + 2] > altPx[k] + EPS && altPx[k + 3] < altPx[k + 1] - EPS)
+         {
+            double level = altPx[k];
+            double inval = altPx[k + 2];
+            if(!CflClosedBeyond(r, n, altIdx[k + 2], 0.0, inval))
+            {
+               CflPushZone(tmp, idx, CFL_TOOL_QM, -1, level - qmTol, level + qmTol, 1, r[altIdx[k]].time, inval);
+               nQM++;
+            }
+         }
+      }
+   }
+
+   // --- 3) Order Block validé par un FVG ---
+   int    nOB  = 0;
+   int    K    = MathMax(1, InpOBMaxLookback);
+   double pct  = MathMax(0.0, MathMin(100.0, InpOBMitigationPct)) / 100.0;
+   int    lastBullOb = -1;
+   int    lastBearOb = -1;
+   for(int t = start + 2; t < n; t++)
+   {
+      int c1 = t - 2;
+
+      // FVG haussier : low(3) > high(1)
+      if(r[t].low > r[c1].high + EPS)
+      {
+         if(InpConfluenceDraw)
+         {
+            bool filled = false;
+            for(int j = t + 1; j < n; j++)
+               if(r[j].low <= r[c1].high + EPS) { filled = true; break; }
+            if(!filled)
+               CflPushZone(tmp, idx, CFL_TOOL_FVG, 1, r[c1].high, r[t].low, 0, r[c1].time, r[c1].high);
+         }
+
+         int ob = -1;
+         for(int j = c1; j >= MathMax(0, c1 - K + 1); j--)
+         {
+            if(r[j].close < r[j].open - EPS) { ob = j; break; }
+         }
+         if(ob >= 0 && ob != lastBullOb)
+         {
+            lastBullOb = ob;
+            double lo  = r[ob].low;
+            double hi  = r[ob].high;
+            double mit = hi - (hi - lo) * pct;
+            bool mitigated = false;
+            for(int j = t + 1; j < n; j++)
+               if(r[j].low <= mit + EPS) { mitigated = true; break; }
+            if(!mitigated)
+            {
+               CflPushZone(tmp, idx, CFL_TOOL_OB, 1, lo, hi, 1, r[ob].time, lo);
+               nOB++;
+            }
+         }
+      }
+
+      // FVG baissier : high(3) < low(1)
+      if(r[t].high < r[c1].low - EPS)
+      {
+         if(InpConfluenceDraw)
+         {
+            bool filled = false;
+            for(int j = t + 1; j < n; j++)
+               if(r[j].high >= r[c1].low - EPS) { filled = true; break; }
+            if(!filled)
+               CflPushZone(tmp, idx, CFL_TOOL_FVG, -1, r[t].high, r[c1].low, 0, r[c1].time, r[c1].low);
+         }
+
+         int ob = -1;
+         for(int j = c1; j >= MathMax(0, c1 - K + 1); j--)
+         {
+            if(r[j].close > r[j].open + EPS) { ob = j; break; }
+         }
+         if(ob >= 0 && ob != lastBearOb)
+         {
+            lastBearOb = ob;
+            double lo  = r[ob].low;
+            double hi  = r[ob].high;
+            double mit = lo + (hi - lo) * pct;
+            bool mitigated = false;
+            for(int j = t + 1; j < n; j++)
+               if(r[j].high >= mit - EPS) { mitigated = true; break; }
+            if(!mitigated)
+            {
+               CflPushZone(tmp, idx, CFL_TOOL_OB, -1, lo, hi, 1, r[ob].time, hi);
+               nOB++;
+            }
+         }
+      }
+   }
+
+   // --- 4) Fibonacci : OTE de la dernière jambe swing->swing confirmée ---
+   int nFib = 0;
+   if(nalt >= 2)
+   {
+      int a = nalt - 2;
+      int b = nalt - 1;
+      double rMin = MathMin(InpFiboOTEMin, InpFiboOTEMax);
+      double rMax = MathMax(InpFiboOTEMin, InpFiboOTEMax);
+
+      if(altDir[a] < 0 && altDir[b] > 0)
+      {
+         // Jambe haussière (bas puis haut) : OTE d'achat sous le haut.
+         double L = altPx[a];
+         double H = altPx[b];
+         double rng = H - L;
+         if(rng > EPS && !CflClosedBeyond(r, n, altIdx[b], L, H))
+         {
+            CflPushZone(tmp, idx, CFL_TOOL_FIB, 1, H - rMax * rng, H - rMin * rng, 1, r[altIdx[a]].time, L);
+            nFib++;
+         }
+      }
+      else if(altDir[a] > 0 && altDir[b] < 0)
+      {
+         // Jambe baissière (haut puis bas) : OTE de vente au-dessus du bas.
+         double H = altPx[a];
+         double L = altPx[b];
+         double rng = H - L;
+         if(rng > EPS && !CflClosedBeyond(r, n, altIdx[b], L, H))
+         {
+            CflPushZone(tmp, idx, CFL_TOOL_FIB, -1, L + rMin * rng, L + rMax * rng, 1, r[altIdx[a]].time, H);
+            nFib++;
+         }
+      }
+   }
+
+   // --- remplacement atomique des zones de ce symbole ---
+   int w  = 0;
+   int nz = ArraySize(g_cfl_zones);
+   for(int i = 0; i < nz; i++)
+   {
+      if(g_cfl_zones[i].sym_idx == idx)
+         continue;
+      if(w != i)
+         g_cfl_zones[w] = g_cfl_zones[i];
+      w++;
+   }
+   ArrayResize(g_cfl_zones, w, 256);
+   int nt = ArraySize(tmp);
+   if(ArrayResize(g_cfl_zones, w + nt, 256) != w + nt)
+   {
+      why = "ARRAY_RESIZE_FAILED";
+      ArrayResize(g_cfl_zones, w, 256);
+      return false;
+   }
+   for(int i = 0; i < nt; i++)
+      g_cfl_zones[w + i] = tmp[i];
+
+   g_cfl_cache[idx].atr    = atr;
+   g_cfl_cache[idx].n_zone = nZone;
+   g_cfl_cache[idx].n_qm   = nQM;
+   g_cfl_cache[idx].n_ob   = nOB;
+   g_cfl_cache[idx].n_fib  = nFib;
+
+   if(InpConfluenceVerbose)
+      PrintFormat("🧭 Confluence cache %s %s | barres=%d | ATR=%.5f | swings=%d | zones=%d | QM=%d | OB=%d | OTE=%d",
+                  sym, EnumToString(InpZoneTimeframe), n, atr, nsw, nZone, nQM, nOB, nFib);
+   return true;
+}
+
+// Cache à jour pour la barre en cours du TF des zones ? Sinon recalcul.
+// force=false (préchauffage) : un recalcul échoué n'est retenté qu'après
+// CFL_RETRY_SEC secondes ; force=true (évaluation d'un signal) : toujours.
+bool CflEnsureFresh(const string symbol, const bool force, int &idx, string &why)
+{
+   why = "";
+   idx = CflGetOrCreateCache(symbol);
+   if(idx < 0)
+   {
+      why = "CACHE_ALLOC_FAILED";
+      return false;
+   }
+
+   datetime curBar = iTime(symbol, InpZoneTimeframe, 0);
+   if(curBar <= 0)
+   {
+      why = "NO_BAR_TIME";
+      g_cfl_cache[idx].ready = false;
+      return false;
+   }
+
+   if(g_cfl_cache[idx].ready && g_cfl_cache[idx].last_bar_time == curBar)
+      return true;
+
+   datetime now = TimeCurrent();
+   if(!force && !g_cfl_cache[idx].ready && g_cfl_cache[idx].last_attempt != 0
+      && (now - g_cfl_cache[idx].last_attempt) < CFL_RETRY_SEC)
+   {
+      why = g_cfl_cache[idx].last_error;
+      return false;
+   }
+
+   g_cfl_cache[idx].last_attempt = now;
+   bool ok = CflRecompute(idx, why);
+   g_cfl_cache[idx].ready         = ok;
+   g_cfl_cache[idx].last_bar_time = (ok ? curBar : 0);
+   g_cfl_cache[idx].last_error    = why;
+
+   if(ok && InpConfluenceDraw && StringCompare(symbol, _Symbol, false) == 0)
+      CflDrawSymbol(idx);
+
+   return ok;
+}
+
+//------------------------- décision -------------------------
+// Renvoie false UNIQUEMENT quand le signal doit être bloqué (mode actif,
+// REJECT, action IGNORE). Données pas prêtes => FAIL-OPEN (true).
+bool ConfluenceEvaluate(const string symbol, const string direction, const double entry,
+                        const double sl, const double tp1, const double tp2,
+                        ConfluenceResult &cr)
+{
+   CflResetResult(cr);
+   cr.evaluated = true;
+   cr.symbol    = symbol;
+   cr.direction = direction;
+   cr.entry     = entry;
+   cr.sl        = sl;
+   cr.tp1       = tp1;
+   cr.tp2       = tp2;
+   cr.shadow    = InpConfluenceShadow;
+
+   ulong t0      = GetMicrosecondCount();
+   int   wantDir = (IsBuy(direction) ? 1 : -1);
+   int   idx     = -1;
+   string why    = "";
+
+   bool ready = false;
+   if(entry > 0.0)
+      ready = CflEnsureFresh(symbol, true, idx, why);
+   else
+      why = "NO_PRICE";
+
+   if(!ready || idx < 0 || idx >= ArraySize(g_cfl_cache))
+   {
+      cr.data_ready = false;
+      cr.decision   = "DATA_NOT_READY";
+      cr.lot_mult   = 1.0;
+      cr.detail     = why;
+      PrintFormat("🧭 Confluence DATA_NOT_READY (fail-open, exécution v1.91) | %s %s | %s", direction, symbol, why);
+      return true;
+   }
+
+   cr.data_ready = true;
+   double atr = g_cfl_cache[idx].atr;
+   double tol = MathMax(0.0, InpZoneTolATR) * atr;
+   cr.atr = atr;
+
+   int nz = ArraySize(g_cfl_zones);
+   for(int i = 0; i < nz; i++)
+   {
+      if(g_cfl_zones[i].sym_idx != idx)
+         continue;
+      int tool = g_cfl_zones[i].tool;
+      if(tool == CFL_TOOL_FVG)
+         continue;
+
+      double zt = (tool == CFL_TOOL_QM ? 0.0 : tol); // la zone QM inclut déjà sa tolérance
+      if(entry < g_cfl_zones[i].lo - zt || entry > g_cfl_zones[i].hi + zt)
+         continue;
+
+      if(g_cfl_zones[i].dir == wantDir)
+      {
+         if(tool == CFL_TOOL_ZONE)     cr.zone  = true;
+         else if(tool == CFL_TOOL_QM)  cr.qm    = true;
+         else if(tool == CFL_TOOL_OB)  cr.obfvg = true;
+         else if(tool == CFL_TOOL_FIB) cr.fibo  = true;
+
+         if(sl > 0.0)
+         {
+            if(wantDir > 0 && sl < g_cfl_zones[i].lo - EPS) cr.sl_protected = true;
+            if(wantDir < 0 && sl > g_cfl_zones[i].hi + EPS) cr.sl_protected = true;
+         }
+      }
+      else
+         cr.opposite = true;
+   }
+
+   cr.aligned_count = (cr.zone ? 1 : 0) + (cr.qm ? 1 : 0) + (cr.obfvg ? 1 : 0) + (cr.fibo ? 1 : 0);
+
+   double score = 0.0;
+   if(cr.zone)         score += InpWeightZone;
+   if(cr.qm)           score += InpWeightQM;
+   if(cr.obfvg)        score += InpWeightOBFVG;
+   if(cr.fibo)         score += InpWeightFibo;
+   if(cr.sl_protected) score += InpWeightSLProtected;
+   if(cr.opposite)     score += InpPenaltyOpposite;
+   cr.score = score;
+
+   double fullTh = InpScoreFull;
+   double redTh  = MathMin(InpScoreReduced, InpScoreFull);
+   double redMult = (InpReducedLotMult > 0.0 ? InpReducedLotMult : 1.0);
+
+   bool reject = false;
+   if(InpConfluenceMode == CFL_MODE_VETO)
+   {
+      if(cr.aligned_count >= 1) { cr.decision = "FULL"; cr.lot_mult = 1.0; }
+      else reject = true;
+   }
+   else
+   {
+      if(score >= fullTh - EPS)      { cr.decision = "FULL";    cr.lot_mult = 1.0; }
+      else if(score >= redTh - EPS)  { cr.decision = "REDUCED"; cr.lot_mult = redMult; }
+      else reject = true;
+   }
+
+   if(reject)
+   {
+      cr.decision = "REJECT";
+      if(InpRejectAction == CFL_REJECT_MIN_LOT)
+      {
+         cr.min_lot  = true;
+         cr.lot_mult = 1.0;
+      }
+      else
+         cr.lot_mult = 0.0;
+   }
+
+   // Mode actif uniquement : la décision agit sur le bundle.
+   if(!InpConfluenceShadow)
+   {
+      if(cr.decision == "REDUCED")
+         g_cfl_lot_mult = cr.lot_mult;
+      if(cr.min_lot)
+         g_cfl_force_min_lot = true;
+      if(cr.decision == "REJECT" && !cr.min_lot)
+         cr.blocked = true;
+   }
+
+   ulong elapsed = GetMicrosecondCount() - t0;
+   cr.detail = StringFormat("atr=%.5f|zones=%d|qm=%d|ob=%d|ote=%d|aligned=%d|eval_us=%I64u",
+                            atr, g_cfl_cache[idx].n_zone, g_cfl_cache[idx].n_qm,
+                            g_cfl_cache[idx].n_ob, g_cfl_cache[idx].n_fib, cr.aligned_count, elapsed);
+
+   PrintFormat("🧭 Confluence %s %s | entry=%.5f | zone=%d qm=%d obfvg=%d fibo=%d sl_prot=%d opp=%d | score=%.2f | décision=%s%s | lot_mult=%s | %s",
+               direction, symbol, entry,
+               (int)cr.zone, (int)cr.qm, (int)cr.obfvg, (int)cr.fibo, (int)cr.sl_protected, (int)cr.opposite,
+               score, cr.decision, (InpConfluenceShadow ? " (OMBRE : sans effet)" : ""),
+               (cr.min_lot ? "MIN" : DoubleToString(cr.lot_mult, 2)), cr.detail);
+
+   return !cr.blocked;
+}
+
+//------------------------- journaux CSV -------------------------
+int CflOpenCsvAppend(const string file)
+{
+   int handle = FileOpen(file, FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI, ';');
+   if(handle == INVALID_HANDLE)
+      handle = FileOpen(file, FILE_WRITE | FILE_CSV | FILE_ANSI, ';');
+   if(handle == INVALID_HANDLE)
+      PrintFormat("⚠️ Impossible d'ouvrir %s", file);
+   return handle;
+}
+
+// Une ligne par signal évalué, écrite APRÈS la tentative d'ouverture du
+// bundle (bundle_status = OPENED / CFL_REJECTED / MAXOPEN / SCOUT_FAIL /
+// MAIN_FAIL). Les tickets SCOUT/MAIN = position_id de history_pnl.csv.
+void CflWriteLogRow(const ConfluenceResult &cr, const string uid, const string status,
+                    const ulong scoutTicket, const ulong mainTicket)
+{
+   int handle = CflOpenCsvAppend(InpConfluenceLogFile);
+   if(handle == INVALID_HANDLE)
+      return;
+
+   if(FileSize(handle) == 0)
+      FileWrite(handle, "timestamp", "signal_uid", "symbol", "direction", "entry", "sl", "tp1", "tp2",
+                "zone", "qm", "obfvg", "fibo", "sl_protege", "opposee", "score", "decision", "shadow",
+                "lot_mult", "scout_ticket", "main_ticket", "tf", "src", "bundle_status", "detail");
+
+   int dg = CflSymbolDigits(cr.symbol);
+   FileSeek(handle, 0, SEEK_END);
+   FileWrite(handle,
+             TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS),
+             uid,
+             cr.symbol,
+             cr.direction,
+             DoubleToString(cr.entry, dg),
+             DoubleToString(cr.sl, dg),
+             DoubleToString(cr.tp1, dg),
+             DoubleToString(cr.tp2, dg),
+             CflBoolStr(cr.zone),
+             CflBoolStr(cr.qm),
+             CflBoolStr(cr.obfvg),
+             CflBoolStr(cr.fibo),
+             CflBoolStr(cr.sl_protected),
+             CflBoolStr(cr.opposite),
+             DoubleToString(cr.score, 2),
+             cr.decision,
+             CflBoolStr(cr.shadow),
+             (cr.min_lot ? "MIN" : DoubleToString(cr.lot_mult, 2)),
+             IntegerToString((long)scoutTicket),
+             IntegerToString((long)mainTicket),
+             g_sig_tf,
+             g_sig_src,
+             status,
+             cr.detail);
+   FileClose(handle);
+}
+
+void CflLogOutcome(const ConfluenceResult &cr, const string uid, const string status,
+                   const ulong scoutTicket, const ulong mainTicket)
+{
+   if(!InpUseConfluence || !cr.evaluated)
+      return;
+
+   CflWriteLogRow(cr, uid, status, scoutTicket, mainTicket);
+
+   if(status == "CFL_REJECTED" || InpConfluenceVirtualAll)
+      CflStartVirtual(cr, uid, status);
+}
+
+void CflLogRecoveryLink(const SignalBundleState &bundle, const ulong recoveryTicket)
+{
+   int handle = CflOpenCsvAppend(InpConfluenceRecoveryLinkFile);
+   if(handle == INVALID_HANDLE)
+      return;
+
+   if(FileSize(handle) == 0)
+      FileWrite(handle, "timestamp", "signal_uid", "symbol", "direction", "recovery_ticket", "scout_ticket", "main_ticket");
+
+   FileSeek(handle, 0, SEEK_END);
+   FileWrite(handle,
+             TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS),
+             bundle.signal_uid,
+             bundle.symbol,
+             bundle.direction,
+             IntegerToString((long)recoveryTicket),
+             IntegerToString((long)bundle.scout_ticket),
+             IntegerToString((long)bundle.main_ticket));
+   FileClose(handle);
+}
+
+//------------------------- suivi virtuel -------------------------
+void CflSaveVirtualPending()
+{
+   int handle = FileOpen(CFL_VIRTUAL_PENDING_FILE, FILE_WRITE | FILE_CSV | FILE_ANSI, ';');
+   if(handle == INVALID_HANDLE)
+   {
+      PrintFormat("⚠️ Impossible d'écrire %s", CFL_VIRTUAL_PENDING_FILE);
+      return;
+   }
+   for(int i = 0; i < ArraySize(g_cfl_virtual); i++)
+   {
+      FileWrite(handle,
+                g_cfl_virtual[i].uid,
+                g_cfl_virtual[i].symbol,
+                g_cfl_virtual[i].direction,
+                DoubleToString(g_cfl_virtual[i].entry, 8),
+                DoubleToString(g_cfl_virtual[i].sl, 8),
+                DoubleToString(g_cfl_virtual[i].tp1, 8),
+                g_cfl_virtual[i].decision,
+                IntegerToString(g_cfl_virtual[i].shadow),
+                g_cfl_virtual[i].bundle_status,
+                IntegerToString((long)g_cfl_virtual[i].started_at),
+                IntegerToString((long)g_cfl_virtual[i].last_msc));
+   }
+   FileClose(handle);
+}
+
+void CflLoadVirtualPending()
+{
+   ArrayResize(g_cfl_virtual, 0);
+   if(!FileIsExist(CFL_VIRTUAL_PENDING_FILE))
+      return;
+
+   int handle = FileOpen(CFL_VIRTUAL_PENDING_FILE, FILE_READ | FILE_CSV | FILE_ANSI, ';');
+   if(handle == INVALID_HANDLE)
+      return;
+
+   while(!FileIsEnding(handle))
+   {
+      string f[11];
+      int    got = 0;
+      for(int k = 0; k < 11; k++)
+      {
+         f[k] = FileReadString(handle);
+         got++;
+         if(FileIsLineEnding(handle) || FileIsEnding(handle))
+            break;
+      }
+      // Avance jusqu'à la fin de la ligne si elle contient plus de champs.
+      while(!FileIsLineEnding(handle) && !FileIsEnding(handle))
+         FileReadString(handle);
+
+      if(got < 11 || StringLen(f[0]) == 0 || StringLen(f[1]) == 0)
+         continue;
+      if(ArraySize(g_cfl_virtual) >= CFL_MAX_VIRTUAL)
+         break;
+
+      int m = ArraySize(g_cfl_virtual);
+      ArrayResize(g_cfl_virtual, m + 1, 16);
+      g_cfl_virtual[m].uid           = f[0];
+      g_cfl_virtual[m].symbol        = f[1];
+      g_cfl_virtual[m].direction     = f[2];
+      g_cfl_virtual[m].entry         = StringToDouble(f[3]);
+      g_cfl_virtual[m].sl            = StringToDouble(f[4]);
+      g_cfl_virtual[m].tp1           = StringToDouble(f[5]);
+      g_cfl_virtual[m].decision      = f[6];
+      g_cfl_virtual[m].shadow        = (int)StringToInteger(f[7]);
+      g_cfl_virtual[m].bundle_status = f[8];
+      g_cfl_virtual[m].started_at    = (datetime)StringToInteger(f[9]);
+      g_cfl_virtual[m].last_msc      = (ulong)StringToInteger(f[10]);
+      SymbolSelect(g_cfl_virtual[m].symbol, true);
+   }
+   FileClose(handle);
+
+   if(ArraySize(g_cfl_virtual) > 0)
+      PrintFormat("🧭 Suivi virtuel : %d signal(aux) en cours rechargé(s)", ArraySize(g_cfl_virtual));
+}
+
+void CflStartVirtual(const ConfluenceResult &cr, const string uid, const string status)
+{
+   if(cr.entry <= 0.0 || cr.sl <= 0.0 || cr.tp1 <= 0.0)
+      return;
+   if(ArraySize(g_cfl_virtual) >= CFL_MAX_VIRTUAL)
+   {
+      PrintFormat("⚠️ Suivi virtuel plein (%d) : %s non suivi", CFL_MAX_VIRTUAL, uid);
+      return;
+   }
+
+   ulong msc = 0;
+   MqlTick tk;
+   if(SymbolInfoTick(cr.symbol, tk))
+      msc = (ulong)tk.time_msc;
+   if(msc == 0)
+      msc = (ulong)TimeCurrent() * 1000;
+
+   int m = ArraySize(g_cfl_virtual);
+   if(ArrayResize(g_cfl_virtual, m + 1, 16) != m + 1)
+      return;
+   g_cfl_virtual[m].uid           = uid;
+   g_cfl_virtual[m].symbol        = cr.symbol;
+   g_cfl_virtual[m].direction     = cr.direction;
+   g_cfl_virtual[m].entry         = cr.entry;
+   g_cfl_virtual[m].sl            = cr.sl;
+   g_cfl_virtual[m].tp1           = cr.tp1;
+   g_cfl_virtual[m].decision      = cr.decision;
+   g_cfl_virtual[m].shadow        = (cr.shadow ? 1 : 0);
+   g_cfl_virtual[m].bundle_status = status;
+   g_cfl_virtual[m].started_at    = TimeCurrent();
+   g_cfl_virtual[m].last_msc      = msc;
+   CflSaveVirtualPending();
+}
+
+bool CflVirtualHit(const bool buy, const double p, const double tp1, const double sl, string &outcome)
+{
+   if(buy)
+   {
+      if(p >= tp1) { outcome = "TP1_FIRST"; return true; }
+      if(p <= sl)  { outcome = "SL_FIRST";  return true; }
+   }
+   else
+   {
+      if(p <= tp1) { outcome = "TP1_FIRST"; return true; }
+      if(p >= sl)  { outcome = "SL_FIRST";  return true; }
+   }
+   return false;
+}
+
+// Parcourt les ticks (côté clôture : bid pour un BUY, ask pour un SELL)
+// depuis le dernier instant déjà vu : capte un spike Boom/Crash même s'il
+// est revenu entre deux passages du timer, et donne l'ordre exact quand TP1
+// et SL sont touchés dans la même minute. Repli sur le prix courant si
+// l'historique de ticks n'est pas disponible (testeur sans ticks réels).
+void CflCheckVirtual(CflVirtualTrack &vt, string &outcome, double &hitPrice, datetime &hitTime, string &method)
+{
+   outcome  = "";
+   hitPrice = 0.0;
+   hitTime  = 0;
+   method   = "";
+
+   bool buy = IsBuy(vt.direction);
+   MqlTick last;
+   if(!SymbolInfoTick(vt.symbol, last))
+      return;
+
+   ulong deadline = ((ulong)vt.started_at + (ulong)MathMax(1, InpVirtualTimeoutHours) * 3600) * 1000;
+   ulong toMsc    = (ulong)last.time_msc;
+   if(toMsc > deadline)
+      toMsc = deadline;
+   if(toMsc <= vt.last_msc)
+      return;
+
+   MqlTick ticks[];
+   int got = CopyTicksRange(vt.symbol, ticks, COPY_TICKS_INFO, vt.last_msc + 1, toMsc);
+   if(got > 0)
+   {
+      int sz = ArraySize(ticks);
+      for(int k = 0; k < got && k < sz; k++)
+      {
+         double p = (buy ? ticks[k].bid : ticks[k].ask);
+         if(p <= 0.0)
+            continue;
+         if(CflVirtualHit(buy, p, vt.tp1, vt.sl, outcome))
+         {
+            hitPrice = p;
+            hitTime  = (datetime)(ticks[k].time_msc / 1000);
+            method   = "TICKS";
+            return;
+         }
+      }
+      vt.last_msc = toMsc;
+      return;
+   }
+
+   // got == 0 : aucun tick dans l'intervalle ; got < 0 : ticks indisponibles.
+   double p = (buy ? last.bid : last.ask);
+   if(p > 0.0 && (ulong)last.time_msc <= deadline && CflVirtualHit(buy, p, vt.tp1, vt.sl, outcome))
+   {
+      hitPrice = p;
+      hitTime  = (datetime)(last.time_msc / 1000);
+      method   = "PRICE";
+      return;
+   }
+   if(got == 0)
+      vt.last_msc = toMsc; // sinon : intervalle conservé, retenté au prochain passage
+}
+
+void CflWriteVirtualRow(const CflVirtualTrack &vt, const string outcome, const double hitPrice,
+                        const datetime hitTime, const string method)
+{
+   int handle = CflOpenCsvAppend(InpConfluenceVirtualFile);
+   if(handle == INVALID_HANDLE)
+      return;
+
+   if(FileSize(handle) == 0)
+      FileWrite(handle, "started_at", "signal_uid", "symbol", "direction", "entry", "sl", "tp1",
+                "decision", "shadow", "bundle_status", "outcome", "resolved_at", "duration_min",
+                "hit_price", "method");
+
+   int    dg  = CflSymbolDigits(vt.symbol);
+   double dur = (hitTime > vt.started_at ? (double)(hitTime - vt.started_at) / 60.0 : 0.0);
+   FileSeek(handle, 0, SEEK_END);
+   FileWrite(handle,
+             TimeToString(vt.started_at, TIME_DATE | TIME_SECONDS),
+             vt.uid,
+             vt.symbol,
+             vt.direction,
+             DoubleToString(vt.entry, dg),
+             DoubleToString(vt.sl, dg),
+             DoubleToString(vt.tp1, dg),
+             vt.decision,
+             IntegerToString(vt.shadow),
+             vt.bundle_status,
+             outcome,
+             TimeToString(hitTime, TIME_DATE | TIME_SECONDS),
+             DoubleToString(dur, 1),
+             DoubleToString(hitPrice, dg),
+             method);
+   FileClose(handle);
+}
+
+void CflUpdateVirtualTracking()
+{
+   int n = ArraySize(g_cfl_virtual);
+   if(n <= 0)
+      return;
+
+   bool     changed    = false;
+   datetime now        = TimeCurrent();
+   long     timeoutSec = (long)MathMax(1, InpVirtualTimeoutHours) * 3600;
+
+   for(int i = n - 1; i >= 0; i--)
+   {
+      if(i >= ArraySize(g_cfl_virtual))
+         continue;
+
+      string   outcome  = "";
+      double   hitPrice = 0.0;
+      datetime hitTime  = 0;
+      string   method   = "";
+      CflCheckVirtual(g_cfl_virtual[i], outcome, hitPrice, hitTime, method);
+
+      if(outcome == "" && (long)(now - g_cfl_virtual[i].started_at) >= timeoutSec)
+      {
+         outcome = "TIMEOUT";
+         hitTime = now;
+         method  = "TIME";
+      }
+
+      if(outcome != "")
+      {
+         CflWriteVirtualRow(g_cfl_virtual[i], outcome, hitPrice, hitTime, method);
+         PrintFormat("🧭 Suivi virtuel %s | %s %s | %s", outcome, g_cfl_virtual[i].direction,
+                     g_cfl_virtual[i].symbol, g_cfl_virtual[i].uid);
+         ArrayRemove(g_cfl_virtual, i, 1); // count explicite (voir v1.90)
+         changed = true;
+      }
+   }
+
+   if(changed)
+      CflSaveVirtualPending();
+}
+
+//------------------------- dessin (optionnel) -------------------------
+color CflZoneColor(const int tool, const int dir)
+{
+   if(tool == CFL_TOOL_ZONE) return (dir > 0 ? C'30,110,60'   : C'130,35,35');
+   if(tool == CFL_TOOL_QM)   return (dir > 0 ? clrDeepSkyBlue : clrOrange);
+   if(tool == CFL_TOOL_OB)   return (dir > 0 ? clrSeaGreen    : clrFireBrick);
+   if(tool == CFL_TOOL_FIB)  return (dir > 0 ? clrKhaki       : clrPlum);
+   return clrDimGray; // FVG
+}
+
+void CflDrawSymbol(const int idx)
+{
+   ObjectsDeleteAll(0, "CFL_");
+   datetime tEnd = TimeCurrent() + (datetime)(PeriodSeconds(InpZoneTimeframe) * 10);
+   int k = 0;
+   for(int i = 0; i < ArraySize(g_cfl_zones); i++)
+   {
+      if(g_cfl_zones[i].sym_idx != idx)
+         continue;
+
+      string name = StringFormat("CFL_%s_%d", CflToolName(g_cfl_zones[i].tool), k);
+      k++;
+      if(!ObjectCreate(0, name, OBJ_RECTANGLE, 0, g_cfl_zones[i].t_from, g_cfl_zones[i].lo, tEnd, g_cfl_zones[i].hi))
+         continue;
+      ObjectSetInteger(0, name, OBJPROP_COLOR,      CflZoneColor(g_cfl_zones[i].tool, g_cfl_zones[i].dir));
+      ObjectSetInteger(0, name, OBJPROP_FILL,       true);
+      ObjectSetInteger(0, name, OBJPROP_BACK,       true);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN,     true);
+      ObjectSetString(0,  name, OBJPROP_TOOLTIP,
+                      StringFormat("%s %s | %.5f - %.5f | touches=%d",
+                                   CflToolName(g_cfl_zones[i].tool), (g_cfl_zones[i].dir > 0 ? "BULL" : "BEAR"),
+                                   g_cfl_zones[i].lo, g_cfl_zones[i].hi, g_cfl_zones[i].touches));
+   }
+   ChartRedraw(0);
+}
+
+//------------------------- cycle de vie -------------------------
+void CflInit()
+{
+   ArrayResize(g_cfl_prewarm, 0);
+   string items[];
+   int n = StringSplit(InpConfluenceSymbols, ',', items);
+   for(int i = 0; i < n; i++)
+   {
+      string s = CollapseSpaces(Trim(items[i]));
+      if(StringLen(s) == 0)
+         continue;
+      string resolved = "";
+      if(!ResolveAndSelectSymbol(s, resolved))
+         continue;
+
+      bool dup = false;
+      for(int j = 0; j < ArraySize(g_cfl_prewarm); j++)
+         if(StringCompare(g_cfl_prewarm[j], resolved, false) == 0) { dup = true; break; }
+      if(dup)
+         continue;
+
+      int m = ArraySize(g_cfl_prewarm);
+      ArrayResize(g_cfl_prewarm, m + 1);
+      g_cfl_prewarm[m] = resolved;
+   }
+
+   CflLoadVirtualPending();
+
+   PrintFormat("🧭 Confluence=ON | ombre=%s | mode=%s | TF=%s | lookback=%d | swing=%d | ATR(%d) | tol=%.2f | qm_tol=%.2f | ob_lookback=%d | mitigation=%.0f%% | OTE=[%.3f;%.3f]",
+               (InpConfluenceShadow ? "ON (aucun effet sur les bundles)" : "OFF (ACTIF)"),
+               (InpConfluenceMode == CFL_MODE_VETO ? "VETO" : "SCORE"),
+               EnumToString(InpZoneTimeframe), InpZoneLookbackBars, InpSwingBars, InpCflATRPeriod,
+               InpZoneTolATR, InpQMTolATR, InpOBMaxLookback, InpOBMitigationPct,
+               MathMin(InpFiboOTEMin, InpFiboOTEMax), MathMax(InpFiboOTEMin, InpFiboOTEMax));
+   PrintFormat("🧭 Poids zone=%.2f qm=%.2f obfvg=%.2f fibo=%.2f sl_prot=%.2f opp=%.2f | seuils full=%.2f reduced=%.2f | mult=%.2f (%s) | reject=%s | préchauffage=%d symbole(s) | virtuel_tous=%s timeout=%dh",
+               InpWeightZone, InpWeightQM, InpWeightOBFVG, InpWeightFibo, InpWeightSLProtected, InpPenaltyOpposite,
+               InpScoreFull, InpScoreReduced, InpReducedLotMult, (InpReducedMainOnly ? "MAIN seulement" : "3 jambes"),
+               (InpRejectAction == CFL_REJECT_MIN_LOT ? "MIN_LOT" : "IGNORE"),
+               ArraySize(g_cfl_prewarm), (InpConfluenceVirtualAll ? "ON" : "OFF"), InpVirtualTimeoutHours);
+}
+
+void CflPrewarmTick()
+{
+   for(int i = 0; i < ArraySize(g_cfl_prewarm); i++)
+   {
+      int    idx = -1;
+      string why = "";
+      CflEnsureFresh(g_cfl_prewarm[i], false, idx, why);
+   }
+}
+
+void CflDeinit()
+{
+   CflSaveVirtualPending();
+   ObjectsDeleteAll(0, "CFL_");
+   ArrayResize(g_cfl_zones, 0);
+   ArrayResize(g_cfl_cache, 0);
+   ArrayResize(g_cfl_prewarm, 0);
+}
+
+//=========================
 //== TRADING / OUVERTURE  ==
 //=========================
 
@@ -2422,7 +3847,7 @@ bool OpenScoutLeg(SignalBundleState &bundle)
    if(baseLot <= 0.0)
       baseLot = InpScoutLot;
 
-   double volume = ResolveLegLot(bundle.symbol, bundle.direction, baseLot, InpUseMatrixLotForScout, true, allowed, slotLabel);
+   double volume = ResolveLegLot(bundle.symbol, bundle.direction, baseLot, InpUseMatrixLotForScout, true, allowed, slotLabel, ROLE_SCOUT);
    if(!allowed || volume <= 0.0)
    {
       BlockSignalByMatrix(bundle.symbol, bundle.direction, slotLabel, baseLot, volume);
@@ -2457,7 +3882,7 @@ bool OpenMainLeg(SignalBundleState &bundle)
    bool allowed = true;
    string slotLabel = "";
    double baseLot = InpLot;
-   double volume = ResolveLegLot(bundle.symbol, bundle.direction, baseLot, InpUseMatrixLotForMain, false, allowed, slotLabel);
+   double volume = ResolveLegLot(bundle.symbol, bundle.direction, baseLot, InpUseMatrixLotForMain, false, allowed, slotLabel, ROLE_MAIN);
    if(!allowed || volume <= 0.0)
    {
       BlockSignalByMatrix(bundle.symbol, bundle.direction, slotLabel, baseLot, volume);
@@ -2497,7 +3922,7 @@ bool OpenRecoveryLeg(SignalBundleState &bundle)
    if(baseLot <= 0.0)
       baseLot = InpScoutLotOverride;
 
-   double volume = ResolveLegLot(bundle.symbol, bundle.direction, baseLot, InpUseMatrixLotForRecovery, false, allowed, slotLabel);
+   double volume = ResolveLegLot(bundle.symbol, bundle.direction, baseLot, InpUseMatrixLotForRecovery, false, allowed, slotLabel, ROLE_RECOVERY);
    if(!allowed || volume <= 0.0)
    {
       PrintFormat("⛔ RECOVERY bloquée par matrice/régime | %s %s | reason=%s | lot_demande=%.2f | lot=%.2f",
@@ -2541,6 +3966,11 @@ bool OpenRecoveryLeg(SignalBundleState &bundle)
    bundle.recovery_opened = true;
    bundle.recovery_ticket = ticket;
    PrintFormat("🔵 RECOVERY déclenchée | ticket=%I64u | slot=%s", ticket, slotLabel);
+
+   // v1.92 : RECOVERY s'ouvre bien après la ligne de confluence_log.csv ;
+   // ce lien permet de rattacher aussi ses clôtures (history_pnl.csv) au signal.
+   if(InpUseConfluence)
+      CflLogRecoveryLink(bundle, ticket);
    return true;
 }
 
@@ -2680,6 +4110,28 @@ bool BuildThreeLegBundleFromSignal(const string rawSignal)
       return false;
    }
 
+   // v1.92 : module de confluence. N'est jamais appelé si InpUseConfluence=
+   // false (comportement v1.91 strict). En mode ombre, ConfluenceEvaluate()
+   // renvoie toujours true et ne touche ni au lot ni à la décision. Un signal
+   // rejeté DOIT être consommé : sinon il resterait dans signal.txt, retenté
+   // à chaque tick, et bloquerait toute la file d'attente (voir v1.86).
+   ConfluenceResult cr;
+   CflResetResult(cr);
+   string cflUid = MakeSignalSignature(g_signal_raw);
+   if(InpUseConfluence)
+   {
+      double cflEntry = (IsBuy(g_direction) ? GetAsk(g_symbol) : GetBid(g_symbol));
+      if(!ConfluenceEvaluate(g_symbol, g_direction, cflEntry, g_stop, g_tp1, g_tp2, cr))
+      {
+         PrintFormat("🚫 Confluence : signal rejeté (IGNORE) | %s %s | entry=%.5f | score=%.2f (réduit>=%.2f) | zone=%d qm=%d obfvg=%d fibo=%d sl_prot=%d opp=%d",
+                     g_direction, g_symbol, cr.entry, cr.score, InpScoreReduced,
+                     (int)cr.zone, (int)cr.qm, (int)cr.obfvg, (int)cr.fibo, (int)cr.sl_protected, (int)cr.opposite);
+         CflLogOutcome(cr, cflUid, "CFL_REJECTED", 0, 0);
+         ConsumeSignalFile();
+         return false;
+      }
+   }
+
    SignalBundleState bundle;
    bundle.active                 = true;
    bundle.raw_signal             = g_signal_raw;
@@ -2713,6 +4165,7 @@ bool BuildThreeLegBundleFromSignal(const string rawSignal)
       PrintFormat("⚠️ MaxOpenTrades bloque le bundle pour %s | count=%d | requis=%d | max=%d | mode_magic_only=%s",
                   bundle.symbol, open_count, requiredImmediateSlots, MaxOpenTrades,
                   (InpCountOnlyOwnMagic ? "true" : "false"));
+      CflLogOutcome(cr, cflUid, "MAXOPEN", 0, 0); // v1.92 (sans effet si confluence inactive)
       ConsumeSignalFile();
       return false;
    }
@@ -2730,6 +4183,7 @@ bool BuildThreeLegBundleFromSignal(const string rawSignal)
       // (PopOldestQueuedSignalInto ne dépile que si le mailbox est vide).
       g_last_signal_signature   = g_bundle.signal_uid;
       g_last_consumed_signature = g_bundle.signal_uid;
+      CflLogOutcome(cr, cflUid, "SCOUT_FAIL", 0, 0); // v1.92 (sans effet si confluence inactive)
       ConsumeSignalFile();
       return false;
    }
@@ -2739,6 +4193,7 @@ bool BuildThreeLegBundleFromSignal(const string rawSignal)
       RollbackBundleEntries(g_bundle, "MAIN_OPEN_FAILED");
       g_last_signal_signature   = g_bundle.signal_uid;
       g_last_consumed_signature = g_bundle.signal_uid;
+      CflLogOutcome(cr, cflUid, "MAIN_FAIL", g_bundle.scout_ticket, 0); // v1.92 (SCOUT rollback)
       ConsumeSignalFile(); // supprime réellement le fichier + marque g_signal_consumed (sinon retraitement en boucle)
       return false;
    }
@@ -2749,6 +4204,7 @@ bool BuildThreeLegBundleFromSignal(const string rawSignal)
    g_last_consumed_signature = g_bundle.signal_uid;
    g_bundle.signal_consumed = true;
 
+   CflLogOutcome(cr, cflUid, "OPENED", g_bundle.scout_ticket, g_bundle.main_ticket); // v1.92 (sans effet si confluence inactive)
    ConsumeSignalFile();
    PrintFormat("📦 Bundle 3 jambes prêt | uid=%s | symbol=%s | scout=%I64u | main=%I64u | recovery_armed=%s",
                g_bundle.signal_uid, g_bundle.symbol, g_bundle.scout_ticket, g_bundle.main_ticket,
@@ -3598,6 +5054,10 @@ int OnInit()
                InpVolSizingLookbackBars, InpVolSizingMinFactor, InpVolSizingMaxFactor);
    PrintFormat("🧾 Historique P&L CSV=%s | fichier=%s", (InpLogClosedTradesToCsv ? "ON" : "OFF"), InpHistoryPnLFile);
    PrintFormat("📬 File d'attente signaux=%s | dossier=%s", (InpUseSignalQueue ? "ON" : "OFF"), InpSignalQueueDir);
+   if(InpUseConfluence)
+      CflInit(); // v1.92
+   else
+      Print("🧭 Confluence=OFF (comportement v1.91)");
    EventSetTimer(MathMax(1, InpTimerSeconds));
    return INIT_SUCCEEDED;
 }
@@ -3607,6 +5067,8 @@ void OnDeinit(const int reason)
    EventKillTimer();
    ReleaseMAHandles();
    ReleaseATRHandles();
+   if(InpUseConfluence)
+      CflDeinit(); // v1.92 : sauvegarde du suivi virtuel + suppression des objets "CFL_"
 }
 
 // Déclenché par le terminal à chaque transaction de trading. On ne s'intéresse
@@ -3750,6 +5212,15 @@ void OnTimer()
    CheckAndTriggerRecoveryLeg();
    ManageOpenPositions();
    ProcessSignalFileIfAny();
+
+   // v1.92 : APRÈS le traitement du signal, pour ne jamais le retarder.
+   // Préchauffage (recalcul seulement à l'ouverture d'une nouvelle barre du
+   // TF des zones) + suivi virtuel des signaux rejetés.
+   if(InpUseConfluence)
+   {
+      CflPrewarmTick();
+      CflUpdateVirtualTracking();
+   }
 }
 
 void OnTick()
