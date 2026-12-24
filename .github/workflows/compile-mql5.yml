@@ -35,11 +35,14 @@ jobs:
           Start-Process -FilePath $setup -ArgumentList "/auto"
 
           $editor = "C:\Program Files\MetaTrader 5\MetaEditor64.exe"
+          $terminal = "C:\Program Files\MetaTrader 5\terminal64.exe"
           $deadline = (Get-Date).AddMinutes(15)
-          while (-not (Test-Path $editor)) {
-            if ((Get-Date) -gt $deadline) { throw "MetaEditor64.exe introuvable après 15 min" }
+          # L'installeur écrit les fichiers l'un après l'autre : attendre les deux.
+          while (-not ((Test-Path $editor) -and (Test-Path $terminal))) {
+            if ((Get-Date) -gt $deadline) { throw "MetaEditor64.exe / terminal64.exe introuvables après 15 min" }
             Start-Sleep -Seconds 10
           }
+          Start-Sleep -Seconds 20  # fin de l'écriture des fichiers
           Write-Host "MetaEditor installé : $editor"
 
           # L'installeur /auto ne lance pas le terminal : on le démarre une
